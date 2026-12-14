@@ -1,0 +1,13 @@
+// Bloque para la config de Waybar (~/.config/waybar/config.jsonc):
+//   1. Añade "custom/g733" a "modules-right" (o a left/center), por ejemplo antes de "tray".
+//   2. Pega este bloque dentro del objeto de la barra.
+//   3. Recarga Waybar: pkill -SIGUSR2 waybar
+// Las rutas suponen ./install.sh con XDG_DATA_HOME por defecto (~/.local/share).
+"custom/g733": {
+    "exec": "~/.local/share/g733-battery-waybar/g733-waybar",
+    "return-type": "json",
+    "restart-interval": 10,
+    "exec-on-event": false,
+    "on-click": "~/.local/share/g733-battery-waybar/g733-popup",
+    "tooltip": true
+}

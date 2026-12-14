@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+"""Módulo de Waybar con la batería del Logitech G733.
+
+Waybar lo lanza en modo continuo (exec sin interval). Cada 60 segundos ejecuta el
+lector g733-battery, que está en la misma carpeta, y escribe en stdout una línea JSON
+con el texto, el tooltip y las clases del módulo. La lógica es la misma que la de
+main.qml en g733-battery-plasmoid.
+
+El estado se guarda en $XDG_RUNTIME_DIR/g733-battery-waybar/state.json, que es lo que
+muestra el panel de detalle (g733-popup). SIGUSR1 fuerza una lectura inmediata: es lo
+que envía el botón Refrescar.
+
+Con dos monitores, Waybar lanza una instancia por barra. Las instancias comparten el
+estado y se turnan con flock: si otra acaba de leer, se usa su lectura en vez de volver
+a consultar el receptor.
+
+Uso: g733-waybar [--once]
+"""
+
+import fcntl
+import html
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+NAME = "g733-battery-waybar"
+MODEL = "Logitech G733"
+READER = os.path.join(os.path.dirname(os.path.realpath(__file__)), "g733-battery")
+INTERVAL = 60       # segundos entre lecturas
+SHARED_FOR = 2      # segundos durante los que una lectura de otra instancia se reutiliza
+LOW_THRESHOLD = 15  # % por debajo del cual se avisa en rojo
+ICON = "\U000f02ce"      # nf-md-headset (Nerd Font)
+LOW_ICON = "\U000f0083"  # nf-md-battery_alert
+LOW_COLOR = "#BF616A"    # rojo de Nord
+
+
+def new_state():
+    """Estado inicial, igual que las propiedades de main.qml."""
+    return {"level": -1,          # 0-100, -1 = sin dato
+            "charging": False,
+            "powered": False,     # conectado a la corriente (cable)
+            "voltage": -1,        # mV que reporta el headset, -1 = sin dato
+            "connected": False,
+            "status": "Leyendo…",
+            "last_read": "—",
+            "updated": 0}
+
+
+def apply_reading(st, connected, level, charging, powered, text):
+    st.update(connected=connected, level=level, charging=charging,
+              powered=powered or charging, status=text,
+              last_read=time.strftime("%H:%M"))
+
+
+def handle_output(st, out):
+    """Actualiza st con la salida JSON de g733-battery."""
+    try:
+        r = json.loads(out)
+        if not isinstance(r, dict):
+            raise ValueError
+    except ValueError:
+        st["voltage"] = -1
+        apply_reading(st, False, -1, False, False,
+                      "El lector no respondió" if out.strip() == "" else "Salida no válida")
+        return
+    cable = bool(r.get("cable"))
+    voltage = r.get("voltage_mv")
+    st["voltage"] = voltage if isinstance(voltage, int) else -1
+    state = r.get("state")
+    if r.get("status") == "ok":
+        texts = {
+            "full": "Llena (cable conectado)" if cable else "Llena",
+            "charging": "Cargando",
+            "discharging": "Conectado, sin cargar" if cable else "Descargando",
+            "unknown": "Estado desconocido",
+        }
+        battery = r.get("battery")
+        apply_reading(st, True, battery if isinstance(battery, int) else -1,
+                      state == "charging", cable or state == "full",
+                      texts.get(state, str(state)))
+        return
+    texts = {
+        "offline": "Apagado (cable conectado)" if cable else "Apagado o fuera de alcance",
+        "not_found": "Receptor no encontrado",
+        "no_permission": "Sin permiso: instala la regla udev",
+        "error": "Error: " + (r.get("error") or "desconocido"),
+    }
+    status = r.get("status")
+    apply_reading(st, False, -1, False, cable, texts.get(status, str(status)))
+
+
+def is_low(st):
+    return st["connected"] and 0 <= st["level"] < LOW_THRESHOLD and not st["charging"]
+
+
+def short_text(st):
+    # ⚡ = cargando de verdad; 🔌 = conectado a la corriente pero sin cargar
+    plug = "⚡" if st["charging"] else ("🔌" if st["powered"] else "")
+    if not st["connected"] or st["level"] < 0:
+        return plug + " —" if plug else "—"
+    return f"{plug}{st['level']}%"
+
+
+def waybar_json(st):
+    """Línea JSON para Waybar (return-type json). text y tooltip van en Pango markup."""
+    esc = lambda s: html.escape(s, quote=False)
+    low = is_low(st)
+    # Ícono atenuado si no hay lectura, como el opacity 0.5 del plasmoide.
+    parts = [ICON if st["connected"] else f"<span alpha='50%'>{ICON}</span>"]
+    if low:
+        # Batería baja: ícono rojo junto al %, igual que el ⚡ al cargar.
+        parts.append(f"<span color='{LOW_COLOR}'>{LOW_ICON}</span>")
+    label = esc(short_text(st))
+    parts.append(f"<span color='{LOW_COLOR}'>{label}</span>" if low else label)
+    classes = ["connected" if st["connected"] else "disconnected"]
+    classes += [c for c, on in (("charging", st["charging"]), ("powered", st["powered"]),
+                                ("low", low)) if on]
+    out = {"text": " ".join(parts),
+           "tooltip": f"<b>{esc(MODEL)}</b>\n{esc(st['status'])} · {esc(st['last_read'])}",
+           "class": classes}
+    if st["connected"] and st["level"] >= 0:
+        out["percentage"] = st["level"]
+    return json.dumps(out, ensure_ascii=False)
+
+
+def runtime_dir():
+    base = os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir()
+    return os.path.join(base, NAME)
+
+
+def load_state(path):
+    st = new_state()
+    try:
+        with open(path) as f:
+            saved = json.load(f)
+        if isinstance(saved, dict):
+            st.update({k: v for k, v in saved.items() if k in st})
+    except (OSError, ValueError):
+        pass
+    return st
+
+
+def save_state(path, st):
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as f:
+        json.dump(st, f, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def run_reader():
+    try:
+        return subprocess.run([sys.executable, READER], capture_output=True, text=True,
+                              timeout=10).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def update():
+    """Lee el headset (o reutiliza la lectura de otra barra) y devuelve el estado."""
+    d = runtime_dir()
+    os.makedirs(d, exist_ok=True)
+    path = os.path.join(d, "state.json")
+    with open(os.path.join(d, "lock"), "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        st = load_state(path)
+        if 0 <= time.time() - st["updated"] < SHARED_FOR:
+            return st
+        handle_output(st, run_reader())
+        st["updated"] = time.time()
+        save_state(path, st)
+        return st
+
+
+def main(argv):
+    # SIGUSR1 (Refrescar) queda pendiente hasta sigtimedwait en vez de matar el proceso.
+    signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGUSR1})
+    while True:
+        st = update()
+        try:
+            print(waybar_json(st), flush=True)
+        except BrokenPipeError:
+            # Waybar cerró la tubería (recarga o fin de sesión): salir sin ruido.
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+            return 0
+        if "--once" in argv:
+            return 0
+        signal.sigtimedwait({signal.SIGUSR1}, INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -1,0 +1,9 @@
+/* Estilos opcionales para ~/.config/waybar/style.css.
+ * El módulo lleva las clases connected/disconnected, charging, powered y low.
+ * El rojo de batería baja va en el propio texto (Pango), no hace falta CSS para él. */
+#custom-g733 {
+    padding: 0 10px;
+    margin: 3px 2px;
+    background: #3B4252;
+    border-radius: 6px;
+}

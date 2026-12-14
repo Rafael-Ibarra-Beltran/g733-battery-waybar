@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""Panel de detalle del módulo g733-waybar: el equivalente al popup del plasmoide.
+
+Waybar lo abre con on-click. Es una superficie layer-shell (GTK4 + gtk4-layer-shell)
+transparente que cubre el monitor del cursor; solo se ve la tarjeta, debajo de la barra
+y a la altura del clic. Los demás monitores reciben una superficie transparente igual,
+sin teclado. Se cierra con un clic fuera de la tarjeta, en cualquier monitor (también
+sobre el propio módulo, como en Plasma), o con Esc.
+
+Muestra el estado que deja g733-waybar en $XDG_RUNTIME_DIR/g733-battery-waybar/state.json
+y lo vuelve a leer cada medio segundo. Refrescar envía SIGUSR1 a g733-waybar; si no está
+corriendo, lo ejecuta una vez con --once.
+"""
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+from ctypes import CDLL
+
+try:
+    # gtk4-layer-shell tiene que cargarse antes que libwayland-client, es decir,
+    # antes de importar Gtk (ver linking.md de gtk4-layer-shell).
+    CDLL("libgtk4-layer-shell.so.0")
+except OSError:
+    sys.exit("g733-popup: falta gtk4-layer-shell")
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+NAME = "g733-battery-waybar"
+MODEL = "Logitech G733"
+APP_ID = "io.github.RafaelIbarraBeltran.G733BatteryWaybar"
+HERE = os.path.dirname(os.path.realpath(__file__))
+DAEMON = "g733-waybar"
+STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or tempfile.gettempdir(), NAME,
+                     "state.json")
+GAP = 6          # px entre la barra y la tarjeta
+MIN_WIDTH = 216  # 12 gridUnit de Kirigami, como el popup del plasmoide
+
+# Paleta Nord, la misma de la config de Waybar.
+CSS = """
+window.battery-popup { background: transparent; }
+/* Una ventana vacía y 100 % transparente no llega a tener buffer y Hyprland no la
+   muestra, así que no recibiría clics: se le da un alfa imperceptible. */
+window.battery-popup-catcher { background-color: rgba(0, 0, 0, 0.004); }
+.card {
+    background-color: #2E3440;
+    color: #ECEFF4;
+    border: 1px solid #4C566A;
+    border-radius: 10px;
+    padding: 12px 16px;
+}
+.card .title { font-weight: 600; font-size: 1.1em; }
+.card .dim { opacity: 0.7; }
+.card button {
+    margin-top: 6px;
+    padding: 4px 12px;
+    color: #ECEFF4;
+    background-color: #3B4252;
+    background-image: none;
+    border: 1px solid #4C566A;
+    border-radius: 6px;
+    box-shadow: none;
+    outline: none;
+}
+.card button:hover { background-color: #434C5E; }
+.card button:active { background-color: #4C566A; }
+.card button:focus-visible { border-color: #88C0D0; }
+"""
+
+
+def hyprctl(what):
+    try:
+        out = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True,
+                             timeout=2).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def placement():
+    """Monitor bajo el cursor y dónde va la tarjeta, según Hyprland. None si no se sabe.
+
+    Devuelve (conector, x del cursor en el monitor, ancho, alto, reservado arriba,
+    reservado abajo, cursor en la mitad de abajo).
+    """
+    cur, mons = hyprctl("cursorpos"), hyprctl("monitors")
+    if not isinstance(cur, dict) or not isinstance(mons, list):
+        return None
+    for m in mons:
+        try:
+            scale = m.get("scale") or 1
+            w, h = m["width"] / scale, m["height"] / scale
+            if m["x"] <= cur["x"] < m["x"] + w and m["y"] <= cur["y"] < m["y"] + h:
+                left, top, right, bottom = m.get("reserved") or (0, 0, 0, 0)
+                return (m["name"], cur["x"] - m["x"], w, h, top, bottom,
+                        cur["y"] - m["y"] > h / 2)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def load_state():
+    try:
+        with open(STATE) as f:
+            st = json.load(f)
+        return st if isinstance(st, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def daemon_pids():
+    """PIDs de los g733-waybar del usuario (uno por barra)."""
+    pids = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            if os.stat(f"/proc/{entry}").st_uid != os.getuid():
+                continue
+            with open(f"/proc/{entry}/cmdline", "rb") as f:
+                args = f.read().split(b"\0")
+        except OSError:
+            continue
+        # Solo el intérprete de Python, no el "sh -c" con el que lo lanza Waybar:
+        # a sh, SIGUSR1 lo mataría.
+        if (len(args) >= 2 and os.path.basename(args[0]).startswith(b"python")
+                and os.path.basename(args[1]) == DAEMON.encode()):
+            pids.append(int(entry))
+    return pids
+
+
+class Popup(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.mtime = None
+
+    def do_activate(self):
+        if self.win is not None:
+            # Otro clic en el módulo con el panel abierto: se cierra, como en Plasma.
+            self.quit()
+            return
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        win = self.win = Gtk.Window(application=self, css_classes=["battery-popup"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "g733-battery-popup")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        card = self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                                   css_classes=["card"])
+        card.set_size_request(MIN_WIDTH, -1)
+        card.append(Gtk.Label(label=MODEL, xalign=0, css_classes=["title"]))
+        self.battery = Gtk.Label(xalign=0)
+        self.status = Gtk.Label(xalign=0)
+        self.voltage = Gtk.Label(xalign=0, css_classes=["dim"])
+        self.last_read = Gtk.Label(xalign=0, css_classes=["dim"])
+        for label in (self.battery, self.status, self.voltage, self.last_read):
+            card.append(label)
+        content = Gtk.Box(spacing=6)
+        content.append(Gtk.Image.new_from_icon_name("view-refresh"))
+        content.append(Gtk.Label(label="Refrescar"))
+        button = Gtk.Button(child=content, halign=Gtk.Align.START)
+        button.connect("clicked", self.refresh)
+        card.append(button)
+        win.set_child(card)
+        self.render()
+
+        place = placement()
+        if place is None:
+            # Sin datos de Hyprland: arriba a la derecha, sin tapar la barra.
+            card.set_halign(Gtk.Align.END)
+            card.set_valign(Gtk.Align.START)
+            card.set_margin_end(GAP)
+            card.set_margin_top(GAP)
+        else:
+            name, x, width, height, top, bottom, lower_half = place
+            monitors = Gdk.Display.get_default().get_monitors()
+            for i in range(monitors.get_n_items()):
+                if monitors.get_item(i).get_connector() == name:
+                    LayerShell.set_monitor(win, monitors.get_item(i))
+                else:
+                    self.add_catcher(monitors.get_item(i))
+            # Cubre también la barra, para que un clic en ella cierre el panel.
+            LayerShell.set_exclusive_zone(win, -1)
+            card_w = card.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
+            card.set_halign(Gtk.Align.START)
+            card.set_margin_start(int(max(GAP, min(x - card_w / 2, width - card_w - GAP))))
+            if lower_half:  # barra abajo: la tarjeta va encima
+                card.set_valign(Gtk.Align.END)
+                card.set_margin_bottom(int(bottom + GAP))
+            else:
+                card.set_valign(Gtk.Align.START)
+                card.set_margin_top(int(top + GAP))
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_press)
+        win.add_controller(click)
+        keys = Gtk.EventControllerKey()
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+
+        GLib.timeout_add(500, self.reload)
+        win.present()
+
+    def add_catcher(self, monitor):
+        """Superficie transparente en otro monitor: un clic en él también cierra el panel."""
+        catcher = Gtk.Window(application=self, css_classes=["battery-popup-catcher"])
+        LayerShell.init_for_window(catcher)
+        LayerShell.set_namespace(catcher, LayerShell.get_namespace(self.win))
+        LayerShell.set_layer(catcher, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(catcher, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_monitor(catcher, monitor)
+        LayerShell.set_exclusive_zone(catcher, -1)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(catcher, edge, True)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: self.quit())
+        catcher.add_controller(click)
+        catcher.present()
+
+    def on_press(self, gesture, n_press, x, y):
+        target = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if target is None or not (target == self.card or target.is_ancestor(self.card)):
+            self.quit()
+
+    def on_key(self, controller, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.quit()
+            return True
+        return False
+
+    def reload(self):
+        try:
+            mtime = os.stat(STATE).st_mtime_ns
+        except OSError:
+            mtime = None
+        if mtime != self.mtime:
+            self.render()
+        return GLib.SOURCE_CONTINUE
+
+    def render(self):
+        try:
+            self.mtime = os.stat(STATE).st_mtime_ns
+        except OSError:
+            self.mtime = None
+        st = load_state()
+        level, voltage = st.get("level", -1), st.get("voltage", -1)
+        self.battery.set_text(f"Batería: {level}%" if st.get("connected") and level >= 0
+                              else "Batería: —")
+        self.status.set_text("Estado: " + str(st.get("status", "Leyendo…")))
+        self.voltage.set_text("Voltaje: " + (f"{voltage} mV" if voltage >= 0 else "—"))
+        self.last_read.set_text("Última lectura: " + str(st.get("last_read", "—")))
+
+    def refresh(self, *_):
+        pids = daemon_pids()
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGUSR1)
+            except OSError:
+                pass
+        if not pids:
+            subprocess.Popen([sys.executable, os.path.join(HERE, DAEMON), "--once"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+
+
+if __name__ == "__main__":
+    sys.exit(Popup().run(None))
